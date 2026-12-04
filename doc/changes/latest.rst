@@ -77,6 +77,8 @@ Fixes
 Enhancements
 ------------
 
+- :bdg-secondary:`Maint` Refactor ``_get_clusters_table_volume`` to reduce complexity (:gh:`6629` by `Yuvraj Lamba`_).
+
 - :bdg-primary:`Doc` Visualize the cross-validation folds in the Haxby decoding and OASIS VBM examples, contrasting held-out runs with held-out participants (:gh:`6779` by `Amirali Moradniaei <https://github.com/AtomicGlance>`_).
 
 - :bdg-success:`API` The ``confounds`` parameter of :func:`~nilearn.signal.clean` and :func:`~nilearn.image.clean_img` now also accepts polars dataframes (alone or in a list or tuple) (:gh:`6730` by `Rémi Gau`_).

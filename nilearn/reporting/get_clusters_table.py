@@ -563,6 +563,97 @@ def _get_clusters_table_surface(
     return result_table
 
 
+def _binarize_and_sort_clusters(
+    temp_stat_map: np.ndarray,
+    stat_threshold: NonNullScalar,
+    two_sided: bool,
+    sign: int,
+    bin_struct: np.ndarray,
+) -> tuple[np.ndarray, list[int]] | None:
+    """Binarize a signed stat map, label clusters, and sort by peak stat."""
+    is_neg_one_sided = not two_sided and stat_threshold < 0
+    binarized = (
+        temp_stat_map < stat_threshold
+        if is_neg_one_sided
+        else temp_stat_map > stat_threshold
+    ).astype(int)
+
+    if np.sum(binarized) == 0:
+        warnings.warn(
+            "No clusters found "
+            f"with stat {'higher' if sign == 1 else 'lower'} "
+            f"than {stat_threshold * sign}",
+            category=UserWarning,
+            stacklevel=find_stack_level(),
+        )
+        return None
+
+    label_map = label(binarized, bin_struct)[0]
+    clust_ids = sorted(np.unique(label_map)[1:])
+    reducer = np.min if is_neg_one_sided else np.max
+    peak_vals = np.array(
+        [reducer(temp_stat_map * (label_map == c)) for c in clust_ids]
+    )
+    sorted_clust_ids = [clust_ids[c] for c in (-peak_vals).argsort()]
+    return label_map, sorted_clust_ids
+
+
+def _extract_cluster_peak_rows(
+    temp_stat_map: np.ndarray,
+    label_map: np.ndarray,
+    clust_ids: list[int],
+    affine: np.ndarray,
+    voxel_size: float,
+    min_distance: NonNullScalar,
+    is_neg_one_sided: bool,
+    sign: int,
+    offset: int,
+) -> list:
+    """Build peak and subpeak table rows for each sorted cluster."""
+    rows: list = []
+    for c_id, c_val in enumerate(clust_ids):
+        cluster_mask = label_map == c_val
+        masked_data = temp_stat_map * cluster_mask
+        if is_neg_one_sided:
+            masked_data *= -1
+
+        cluster_size_mm = int(np.sum(cluster_mask) * voxel_size)
+        subpeak_ijk, subpeak_vals = _local_max(
+            masked_data,
+            affine,
+            min_distance=min_distance,
+        )
+        subpeak_vals *= sign
+        subpeak_xyz = np.asarray(
+            coord_transform(
+                subpeak_ijk[:, 0],
+                subpeak_ijk[:, 1],
+                subpeak_ijk[:, 2],
+                affine,
+            )
+        ).T
+
+        n_subpeaks = np.min((len(subpeak_vals), 4))
+        for subpeak in range(n_subpeaks):
+            cluster_label = (
+                c_id + offset + 1
+                if subpeak == 0
+                else f"{c_id + offset + 1}{ascii_lowercase[subpeak - 1]}"
+            )
+            size_col: int | str = cluster_size_mm if subpeak == 0 else ""
+            rows.append(
+                [
+                    cluster_label,
+                    subpeak_xyz[subpeak, 0],
+                    subpeak_xyz[subpeak, 1],
+                    subpeak_xyz[subpeak, 2],
+                    subpeak_vals[subpeak],
+                    size_col,
+                ]
+            )
+    return rows
+
+
 def _get_clusters_table_volume(
     stat_img: Nifti1Image,
     stat_threshold: NonNullScalar,
@@ -579,139 +670,63 @@ def _get_clusters_table_volume(
         raise ValueError("'min_distance' must be positive.")
 
     cols = ["Cluster ID", "X", "Y", "Z", "Peak Stat", "Cluster Size (mm3)"]
-
     label_maps: list[Nifti1Image] = []
 
-    # check that stat_img is niimg-like object and 3D
     stat_img = check_niimg_3d(stat_img)
     affine = stat_img.affine
     shape = stat_img.shape
-
-    # If cluster threshold is used, there is chance that stat_map will be
-    # modified, therefore copy is needed
     stat_map = safe_get_data(
         stat_img,
         ensure_finite=True,
         copy_data=(cluster_threshold != 0),
     )
 
-    # Define array for 6-connectivity, aka NN1 or "faces"
     bin_struct = generate_binary_structure(rank=3, connectivity=1)
-
     voxel_size = np.prod(stat_img.header.get_zooms())
 
     clusters_found = False
     signs = [1, -1] if two_sided else [1]
     rows: list = []
+    is_neg_one_sided = not two_sided and stat_threshold < 0
 
     for sign in signs:
         offset = len(rows)
-
-        # Flip map if necessary
         temp_stat_map = stat_map * sign
-
-        # Binarize using cluster-defining threshold
-        if not two_sided and stat_threshold < 0:
-            binarized = temp_stat_map < stat_threshold
-        else:
-            binarized = temp_stat_map > stat_threshold
-        binarized = binarized.astype(int)
-
-        # If the stat threshold is too high
-        # simply return an empty dataframe
-        if np.sum(binarized) == 0:
-            warnings.warn(
-                "No clusters found "
-                f"with stat {'higher' if sign == 1 else 'lower'} "
-                f"than {stat_threshold * sign}",
-                category=UserWarning,
-                stacklevel=find_stack_level(),
-            )
+        result = _binarize_and_sort_clusters(
+            temp_stat_map, stat_threshold, two_sided, sign, bin_struct
+        )
+        if result is None:
             continue
 
-        # Now re-label and create table
-        label_map = label(binarized, bin_struct)[0]
-        clust_ids = sorted(np.unique(label_map)[1:])
-        if not two_sided and stat_threshold < 0:
-            peak_vals = np.array(
-                [np.min(temp_stat_map * (label_map == c)) for c in clust_ids]
-            )
-        else:
-            peak_vals = np.array(
-                [np.max(temp_stat_map * (label_map == c)) for c in clust_ids]
-            )
-        # Sort by descending max value
-        clust_ids = [clust_ids[c] for c in (-peak_vals).argsort()]
+        label_map, clust_ids = result
 
         if return_label_maps:
-            # Relabel label_map based on sorted ids
             relabel_idx = np.insert(clust_ids, 0, 0).argsort().astype(np.int32)
             relabel_map = relabel_idx[label_map.flatten()].reshape(shape)
-            # Save label maps as nifti objects
             label_maps.append(
                 new_img_like(stat_img, relabel_map, affine=affine)
             )
 
-        for c_id, c_val in enumerate(clust_ids):
-            cluster_mask = label_map == c_val
-            masked_data = temp_stat_map * cluster_mask
-            if not two_sided and stat_threshold < 0:
-                # in this we will want to find the local minima
-                masked_data *= -1
-
-            cluster_size_mm = int(np.sum(cluster_mask) * voxel_size)
-
-            # Get peaks, subpeaks and associated statistics
-            subpeak_ijk, subpeak_vals = _local_max(
-                masked_data,
-                stat_img.affine,
+        rows.extend(
+            _extract_cluster_peak_rows(
+                temp_stat_map=temp_stat_map,
+                label_map=label_map,
+                clust_ids=clust_ids,
+                affine=affine,
+                voxel_size=voxel_size,
                 min_distance=min_distance,
+                is_neg_one_sided=is_neg_one_sided,
+                sign=sign,
+                offset=offset,
             )
-            subpeak_vals *= sign  # flip signs if necessary
-            subpeak_xyz = np.asarray(
-                coord_transform(
-                    subpeak_ijk[:, 0],
-                    subpeak_ijk[:, 1],
-                    subpeak_ijk[:, 2],
-                    stat_img.affine,
-                )
-            ).T
-
-            # Only report peak and, at most, top 3 subpeaks.
-            n_subpeaks = np.min((len(subpeak_vals), 4))
-            for subpeak in range(n_subpeaks):
-                if subpeak == 0:
-                    row = [
-                        c_id + offset + 1,
-                        subpeak_xyz[subpeak, 0],
-                        subpeak_xyz[subpeak, 1],
-                        subpeak_xyz[subpeak, 2],
-                        subpeak_vals[subpeak],
-                        cluster_size_mm,
-                    ]
-                else:
-                    # Subpeak naming convention is cluster num+letter:
-                    # 1a, 1b, etc
-                    sp_id = (
-                        f"{c_id + offset + 1}{ascii_lowercase[subpeak - 1]}"
-                    )
-                    row = [
-                        sp_id,
-                        subpeak_xyz[subpeak, 0],
-                        subpeak_xyz[subpeak, 1],
-                        subpeak_xyz[subpeak, 2],
-                        subpeak_vals[subpeak],
-                        "",
-                    ]
-                rows += [row]
-
-        # If we reach this point, there are clusters in this sign
+        )
         clusters_found = True
 
-    if clusters_found:
-        result_table = pd.DataFrame(columns=cols, data=rows)
-    else:
-        result_table = pd.DataFrame(columns=cols)
+    result_table = (
+        pd.DataFrame(columns=cols, data=rows)
+        if clusters_found
+        else pd.DataFrame(columns=cols)
+    )
 
     return (result_table, label_maps) if return_label_maps else result_table
 
